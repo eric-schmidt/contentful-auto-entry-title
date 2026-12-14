@@ -31,7 +31,7 @@ would 404.
 
 ### Why it exists at all
 
-Editing a concept's *notation* (e.g. changing what `MRRL` renders as) fires
+Editing a concept's _notation_ (e.g. changing what `MRRL` renders as) fires
 **no App Event** — taxonomy changes aren't in the valid-topics list, so
 `functions/handler/index.ts` has nothing to subscribe to. The reverse index
 does exist, so propagation was one trigger short of working. That gap is real.
@@ -75,14 +75,27 @@ Open questions to settle when picking this up:
 
 ### Part 2 — bulk writes, to stop the 429s
 
-**The motivating problem.** `recomputeTitleForEntries` is a sequential
-`for` loop doing one `cma.entry.patch` per entry, with **no 429 handling
-anywhere** — no retry, no backoff, no throttle. The CMA caps around 7 req/s,
-and per entry the loop also spends fragment reads (`referencedEntryTitle` does
-a `cma.entry.get`, `publicationDate` hits scheduled-actions). A concept applied
-to a few hundred entries will rate-limit. This repo has already been burned by
-429 storms once — that is why
-`createManagedTitleFieldLookup` memoizes editor interfaces per content type.
+**The motivating problem — write-side now ADDRESSED.**
+`recomputeTitleForEntries` was a sequential `for` loop doing one
+`cma.entry.patch` per entry with **no 429 handling anywhere**. It now runs
+through `mapWithConcurrency` (limit 3) with each PATCH wrapped in
+`withRateLimitRetry`, and returns `{ considered, updated, skipped, failed }` so
+a caller can tell a clean run from one that failed on every entry. See
+`functions/shared/rateLimit.ts`.
+
+Note for anyone revisiting this: the CMA SDK's own `retryOnError` / `throttle`
+could **not** have been used. They are axios interceptors installed only by
+`RestAdapter`, and both `sdk.cma` and `context.cma` are `apiAdapter` clients
+that bypass it — passing those options there is a type error. Details in
+`AGENTS.md` ("Cross-stack gotchas") and the `rateLimit.ts` header.
+
+Still open: the CMA caps around 7 req/s and per entry the loop also spends
+fragment reads (`referencedEntryTitle` does a `cma.entry.get`, `publicationDate`
+hits scheduled-actions), so **reads remain unthrottled** and a few hundred
+entries still exceeds the 30s invocation — the resumable `skip`/`limit` batching
+is the remaining fix, not more backoff. This repo has already been burned by 429
+storms once — that is why `createManagedTitleFieldLookup` memoizes editor
+interfaces per content type.
 
 **Intended direction:** use the **Bulk Entry Content Operations** API for the
 write side of the action. Confirmed constraints from the docs, all of which
@@ -99,7 +112,7 @@ shape the design:
   job completes**, so error handling has two levels.
 - **Updates are PUT-like and overwrite the whole entry**: each item needs
   `sys.id`, a matching `sys.version`, and **`fields` in full** — omitted fields
-  are **removed**. Our current write is a *surgical JSON-Patch* on one title
+  are **removed**. Our current write is a _surgical JSON-Patch_ on one title
   field. This is the biggest risk in the whole item: getting it wrong deletes
   content. It also means the version-conflict window widens from one PATCH to
   an upload-plus-poll cycle.
@@ -125,7 +138,7 @@ assembled before the job runs.
 
 - **Draft writes only.** `cma.entry.patch` is the only CMA mutation in the repo
   and there are zero `.publish()` calls. That is what makes recursion safety
-  *structural*: draft writes emit `Entry.save`, which the dispatcher doesn't
+  _structural_: draft writes emit `Entry.save`, which the dispatcher doesn't
   route. A bulk **publish** would re-enter the `Entry.publish` handler.
 - **Never write a title composed without a concept reader.** The action already
   bails when no delivery key was inlined. Recomputing every title with no
@@ -143,3 +156,50 @@ assembled before the job runs.
   concept-reader construction to reuse.
 - `README.md` "Propagating concept edits" → "Known limitations" — the
   user-facing statement of this gap, which should shrink when this lands.
+
+## Add CI — nothing is verified automatically today
+
+**Status:** deferred (2026-12-14). There is no `.github/workflows` directory at
+all, so no push or PR runs anything. Every gate in this repo is manual, and
+`AGENTS.md` only tells a human to run them.
+
+### Why this bites harder here than usual
+
+- **`npm run build` does not typecheck.** `vite build` and vitest both only
+  transpile, so `npx tsc --noEmit` is the repo's ONLY typecheck gate. A PR can
+  be green-looking, build fine, and still not compile.
+- Several invariants this codebase depends on are enforced by tests rather than
+  by types — the `""`-versus-`null` data-loss guard, the `subscribe`/`compute`
+  parity table, and the optional-context-key forwarding in
+  `functions/handler/index.spec.ts`. Nothing re-checks them on push.
+
+### The jobs worth having, in dependency order
+
+1. **`npx tsc --noEmit`** — needs no secrets. Highest value per line of YAML.
+2. **`npm run test:ci`** — run-once mode. Needs no secrets; `__DELIVERY_KEY__`
+   and `__APP_DEFINITION_ID__` are stubbed per-spec with `vi.stubGlobal`.
+3. **`npx prettier --check .`** — see the blocker below before adding this one.
+4. **`npm run build`** — only this one needs a secret:
+   `build:functions` **throws** without `CONTENTFUL_APP_DEF_ID`
+   (`esbuild.functions.config.js`), and warns-but-continues without
+   `CONTENTFUL_DELIVERY_KEY`. Either provide both as repo secrets or skip the
+   build job on PRs from forks. Note a built bundle carries the delivery key, so
+   never upload `build/` as a workflow artifact.
+
+Pin Node to 22 to match `.nvmrc`. Use `npm ci`, not `npm install`.
+
+### Known blocker for a formatting gate
+
+`npx prettier --check` currently **fails on `main`**. Three files were already
+unformatted before any of this work:
+
+- `functions/handler/actions.spec.ts`
+- `functions/handler/releaseDate.ts`
+- `src/fragments/retry.ts`
+
+Each has a long import or signature that pre-dates the `.prettierrc` fix in
+`afc15cb`. A formatting-only commit has to land first, or job 3 is red from day
+one. Keep that commit separate so it doesn't blur a behavioural diff.
+
+There is also **no `lint` script**, even though ESLint config exists (`extends:
+react-app`). Adding one is optional; the typecheck gate catches more.
