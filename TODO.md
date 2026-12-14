@@ -156,3 +156,50 @@ assembled before the job runs.
   concept-reader construction to reuse.
 - `README.md` "Propagating concept edits" → "Known limitations" — the
   user-facing statement of this gap, which should shrink when this lands.
+
+## Add CI — nothing is verified automatically today
+
+**Status:** deferred (2026-12-14). There is no `.github/workflows` directory at
+all, so no push or PR runs anything. Every gate in this repo is manual, and
+`AGENTS.md` only tells a human to run them.
+
+### Why this bites harder here than usual
+
+- **`npm run build` does not typecheck.** `vite build` and vitest both only
+  transpile, so `npx tsc --noEmit` is the repo's ONLY typecheck gate. A PR can
+  be green-looking, build fine, and still not compile.
+- Several invariants this codebase depends on are enforced by tests rather than
+  by types — the `""`-versus-`null` data-loss guard, the `subscribe`/`compute`
+  parity table, and the optional-context-key forwarding in
+  `functions/handler/index.spec.ts`. Nothing re-checks them on push.
+
+### The jobs worth having, in dependency order
+
+1. **`npx tsc --noEmit`** — needs no secrets. Highest value per line of YAML.
+2. **`npm run test:ci`** — run-once mode. Needs no secrets; `__DELIVERY_KEY__`
+   and `__APP_DEFINITION_ID__` are stubbed per-spec with `vi.stubGlobal`.
+3. **`npx prettier --check .`** — see the blocker below before adding this one.
+4. **`npm run build`** — only this one needs a secret:
+   `build:functions` **throws** without `CONTENTFUL_APP_DEF_ID`
+   (`esbuild.functions.config.js`), and warns-but-continues without
+   `CONTENTFUL_DELIVERY_KEY`. Either provide both as repo secrets or skip the
+   build job on PRs from forks. Note a built bundle carries the delivery key, so
+   never upload `build/` as a workflow artifact.
+
+Pin Node to 22 to match `.nvmrc`. Use `npm ci`, not `npm install`.
+
+### Known blocker for a formatting gate
+
+`npx prettier --check` currently **fails on `main`**. Three files were already
+unformatted before any of this work:
+
+- `functions/handler/actions.spec.ts`
+- `functions/handler/releaseDate.ts`
+- `src/fragments/retry.ts`
+
+Each has a long import or signature that pre-dates the `.prettierrc` fix in
+`afc15cb`. A formatting-only commit has to land first, or job 3 is red from day
+one. Keep that commit separate so it doesn't blur a behavioural diff.
+
+There is also **no `lint` script**, even though ESLint config exists (`extends:
+react-app`). Adding one is optional; the typecheck gate catches more.
